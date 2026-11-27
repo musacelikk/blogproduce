@@ -26,6 +26,8 @@ function buildService(overrides: any = {}) {
     organizationId: 'org-1',
     projectId: 'proj-1',
     lastError: 'OpenAI quota exceeded',
+    authorId: 'user-1',
+    hiddenByAdmin: false,
     ...overrides.post,
   };
 
@@ -77,7 +79,11 @@ function buildService(overrides: any = {}) {
 
   const sqsService = {
     sendGeneratePostMessage: overrides.sqsFails
-      ? jest.fn().mockRejectedValue(new Error('queue unreachable'))
+      ? jest.fn().mockRejectedValue(
+          new Error(
+            'queue unreachable: https://sqs.eu-central-1.amazonaws.com/123456789012/generate-post',
+          ),
+        )
       : jest.fn().mockResolvedValue(undefined),
   };
 
@@ -186,5 +192,50 @@ describe('PostsService.retry', () => {
       'post-1',
       expect.objectContaining({ status: PostStatus.FAILED }),
     );
+  });
+});
+
+describe('PostsService.retry guards', () => {
+  it('refuses a post an admin has hidden', async () => {
+    const { service, sqsService, billingService } = buildService({
+      post: { hiddenByAdmin: true },
+    });
+
+    await expect(service.retry(user, 'post-1')).rejects.toBeInstanceOf(ForbiddenException);
+    // Nothing is authorized or queued: an admin removed this article, and a
+    // retry would both resurrect it and spend the customer's allowance on it.
+    expect(billingService.authorizeGeneration).not.toHaveBeenCalled();
+    expect(sqsService.sendGeneratePostMessage).not.toHaveBeenCalled();
+  });
+
+  it('refuses when the billed principal is not the one being authorized', async () => {
+    // The worker bills `post.authorId`. Authorizing the workspace owner while
+    // charging someone else would let one account spend another's allowance.
+    const { service, sqsService } = buildService({ post: { authorId: 'someone-else' } });
+
+    await expect(service.retry(user, 'post-1')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(sqsService.sendGeneratePostMessage).not.toHaveBeenCalled();
+  });
+
+  it('authorizes the principal the worker will bill', async () => {
+    const { service, billingService } = buildService();
+
+    await service.retry(user, 'post-1');
+
+    expect(billingService.authorizeGeneration).toHaveBeenCalledWith('user-1', 'pro');
+  });
+
+  it('does not put a raw infrastructure error into the customer-visible field', async () => {
+    const { service, postsRepository } = buildService({ sqsFails: true });
+
+    await expect(service.retry(user, 'post-1')).rejects.toThrow();
+
+    const stored = postsRepository.update.mock.calls.find(
+      (c: any[]) => c[1]?.status === PostStatus.FAILED,
+    );
+    // `lastError` is rendered straight onto the customer's dashboard. An SQS
+    // client error carries the queue URL, which carries the AWS account id.
+    expect(stored[1].lastError).not.toContain('queue unreachable');
+    expect(stored[1].lastError).toBeTruthy();
   });
 });

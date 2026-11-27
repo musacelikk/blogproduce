@@ -650,6 +650,26 @@ export class PostsService {
       throw new BadRequestException('Sadece başarısız bloglar tekrar denenebilir.');
     }
 
+    // Same guard create() and update() apply before publishing: an article an
+    // admin removed must not be resurrected into the pipeline, and must not
+    // spend the customer's allowance on its way back.
+    if (post.hiddenByAdmin) {
+      throw new ForbiddenException(
+        "Admin tarafından gizlenmiş blog'lar tekrar denenemez. Lütfen admin ile iletişime geçin.",
+      );
+    }
+
+    // The worker bills `post.authorId` (`recordUsage(post.authorId, …)`), so
+    // that is the principal the gate has to check. Authorizing the workspace
+    // owner while charging someone else would let one account spend another's
+    // allowance — latent today, because every path that creates a generation
+    // job sets authorId to the owner, but it fails closed rather than relying
+    // on an invariant maintained elsewhere.
+    const billedUserId = post.authorId || user.id;
+    if (billedUserId !== user.id) {
+      throw new ForbiddenException('Bu blog başka bir kullanıcıya faturalanıyor.');
+    }
+
     const previousJob = await this.generationJobRepository.findOne({
       where: { postId: post.id },
       order: { createdAt: 'DESC' },
@@ -672,7 +692,10 @@ export class PostsService {
       .createQueryBuilder()
       .update(Post)
       .set({ status: PostStatus.QUEUED, lastError: null })
-      .where('id = :id AND status = :failed', { id: post.id, failed: PostStatus.FAILED })
+      .where('id = :id AND status = :failed AND hidden_by_admin = false', {
+        id: post.id,
+        failed: PostStatus.FAILED,
+      })
       .execute();
 
     if (!claim.affected) {
@@ -717,10 +740,19 @@ export class PostsService {
     } catch (error) {
       // Without this the post is stranded in QUEUED with no message behind it,
       // and the retry button is gone — the dead end this exists to remove.
-      const message = error instanceof Error ? error.message : 'Kuyruk erişilemedi';
+      //
+      // `lastError` is rendered straight onto the customer's dashboard, so the
+      // raw error stays in the log: an SQS client error carries the queue URL,
+      // and the queue URL carries the AWS account id. Everything else written
+      // to this field goes through the worker's `classifyError`, which exists
+      // to produce a message a customer can act on; this matches that.
+      this.logger.error(
+        `Failed to enqueue retry for post ${post.id}`,
+        error instanceof Error ? error.stack : String(error),
+      );
       await this.postsRepository.update(post.id, {
         status: PostStatus.FAILED,
-        lastError: `Tekrar deneme kuyruğa alınamadı: ${message}`,
+        lastError: 'Tekrar deneme kuyruğa alınamadı. Lütfen birkaç dakika sonra tekrar deneyin.',
       });
       await this.generationJobRepository.save({ ...savedJob, status: JobStatus.FAILED });
       throw error;
