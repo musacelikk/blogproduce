@@ -8,6 +8,16 @@ import { MailService } from './mail.service';
  */
 const SEND_TIMEOUT_MS = 15_000;
 
+/**
+ * Floor between *attempts*, separate from the success cooldown.
+ *
+ * A send that times out must not silence the alert for six hours — it never
+ * demonstrably went out. But without any floor, an unreachable mail server
+ * costs SEND_TIMEOUT_MS on the worker's failure path for *every* failed job,
+ * which is the stall the timeout exists to prevent, just metered per message.
+ */
+const ATTEMPT_FLOOR_MS = 5 * 60 * 1000;
+
 /** Six hours. Long enough that a dead key is one mail, short enough to re-nag. */
 const DEFAULT_COOLDOWN_MINUTES = 360;
 
@@ -65,6 +75,7 @@ export interface GenerationFailureContext {
 export class ProviderAlertService {
   private readonly logger = new Logger(ProviderAlertService.name);
   private readonly lastSentAt = new Map<string, number>();
+  private readonly lastAttemptAt = new Map<string, number>();
 
   constructor(
     private readonly mail: MailService,
@@ -94,6 +105,10 @@ export class ProviderAlertService {
       }
 
       if (!this.shouldSend(reason, now)) return;
+
+      // Recorded before the send, so a hang or a failure still throttles the
+      // next job. A successful send sets the longer cooldown below.
+      this.lastAttemptAt.set(reason, now.getTime());
 
       // Hard ceiling on the whole send. The caller is the worker's failure
       // path: if this hangs, the SQS message is never deleted, the visibility
@@ -132,6 +147,10 @@ export class ProviderAlertService {
   }
 
   private shouldSend(reason: string, now: Date): boolean {
+    const attempted = this.lastAttemptAt.get(reason);
+    if (attempted !== undefined && now.getTime() - attempted < ATTEMPT_FLOOR_MS) {
+      return false;
+    }
     const previous = this.lastSentAt.get(reason);
     if (previous === undefined) return true;
     return now.getTime() - previous >= this.cooldownMs();

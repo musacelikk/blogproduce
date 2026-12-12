@@ -190,6 +190,13 @@ fiftieth topic was consumed. The query now joins the post and filters on `DRAFT`
 bounds *work* rather than history. Keep the topic join: selecting drafts by workspace instead
 would publish ones the customer deliberately left unfinished.
 
+It also requires `published_revision_id IS NULL`, in the select **and** in the claim. `unpublish()`
+puts a post back to `DRAFT` and clears `publishedAt`, so an article the customer deliberately took
+down is indistinguishable from one that never went live — and its topic is still `used`. Without
+that predicate the widened window re-publishes it within five minutes, overriding them.
+`publishedRevisionId` is the durable marker because an unpublish leaves it; `scheduledAt` is not,
+because `publish()` clears it.
+
 **Topic refills are throttled** on `topicsPlannedAt` (6 hours). Planning is the one step in a tick
 that costs a provider call, and because a failed run now releases its cadence slot, an unfillable
 queue would otherwise buy one planner call every hour forever. The column was already written by
@@ -301,7 +308,9 @@ limits would train them to ignore the alert that means every generation is faili
 fails every message on the queue, so the alert is rate-limited per reason; the cooldown is
 in-memory and per-process, which costs at most one duplicate mail across a deploy and saves a
 table, an entity and a migration for a notification timer. It only starts the cooldown when the
-mail actually went out.
+mail actually went out — but a *shorter* attempt floor is recorded before every send, because
+otherwise an unreachable mail server costs the send timeout on the worker's failure path for every
+failed job, which is the stall the timeout exists to prevent, metered per message instead.
 
 `MailModule` is `@Global()` and registered in **both** root modules. The worker boots
 `WorkerAppModule`, so a provider it injects that is only reachable from `AppModule` is not a

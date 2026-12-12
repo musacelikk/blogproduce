@@ -457,6 +457,14 @@ export class AutopilotService {
       .where('t.config_id IN (:...configIds)', { configIds: autoConfigs.map((c) => c.id) })
       .andWhere('t.status = :used', { used: TopicIdeaStatus.USED })
       .andWhere('p.status = :draft', { draft: PostStatus.DRAFT })
+      // Hand each article over once. `unpublish()` puts a post back to DRAFT
+      // and clears `publishedAt`, so an article the customer deliberately took
+      // down looks exactly like one that never went live — and its topic is
+      // still `used`, so without this autopilot would re-publish it within
+      // five minutes, overriding them. `publishedRevisionId` survives an
+      // unpublish, which is what makes it the durable marker; `scheduledAt`
+      // does not, because `publish()` clears it.
+      .andWhere('p.published_revision_id IS NULL')
       .orderBy('t.used_at', 'ASC')
       .limit(PUBLISH_BATCH)
       .select('t.post_id', 'postId')
@@ -475,6 +483,7 @@ export class AutopilotService {
         .set({ status: PostStatus.SCHEDULED, scheduledAt: now })
         .where('id = :id', { id: row.postId })
         .andWhere('status = :draft', { draft: PostStatus.DRAFT })
+        .andWhere('published_revision_id IS NULL')
         .execute();
 
       if ((claim.affected ?? 0) > 0) scheduled++;

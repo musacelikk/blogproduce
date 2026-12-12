@@ -110,10 +110,12 @@ describe('ProviderAlertService', () => {
     });
     const error = new Error('insufficient_quota');
 
-    await service.reportGenerationFailure(error);
-    await service.reportGenerationFailure(error);
+    const t0 = new Date('2026-12-12T09:00:00Z');
+    await service.reportGenerationFailure(error, t0);
+    // Past the attempt floor: a failed send must not silence the next alert
+    // for the full success cooldown.
+    await service.reportGenerationFailure(error, new Date(t0.getTime() + 6 * 60 * 1000));
 
-    // The first attempt did not reach anyone, so it must not silence the second.
     expect(sent).toHaveLength(2);
   });
 
@@ -177,9 +179,31 @@ describe('ProviderAlertService send timeout', () => {
     jest.advanceTimersByTime(20_000);
     await first;
 
-    jest.useRealTimers();
-    // The first alert never demonstrably went out, so the second must try.
-    await service.reportGenerationFailure(new Error('insufficient_quota'));
+    // The first alert never demonstrably went out, so once the short attempt
+    // floor has passed the second must try again — unlike a success, which
+    // holds for hours.
+    await service.reportGenerationFailure(
+      new Error('insufficient_quota'),
+      new Date(Date.now() + 6 * 60 * 1000),
+    );
     expect(mail.send).toHaveBeenCalledTimes(2);
+    jest.useRealTimers();
+  });
+});
+
+describe('ProviderAlertService attempt floor', () => {
+  it('does not retry the send for every failed job while the mailer is down', async () => {
+    const { service, mail } = build();
+    mail.send.mockResolvedValue(false);
+    const error = new Error('insufficient_quota');
+    const t0 = new Date('2026-12-12T09:00:00Z');
+
+    // Twenty jobs failing in the same minute, as a dead API key produces.
+    for (let i = 0; i < 20; i++) {
+      await service.reportGenerationFailure(error, new Date(t0.getTime() + i * 1000));
+    }
+
+    // Otherwise each one pays the send timeout on the worker's failure path.
+    expect(mail.send).toHaveBeenCalledTimes(1);
   });
 });

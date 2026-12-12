@@ -875,3 +875,45 @@ describe('AutopilotService.publishReadyPosts window', () => {
     expect(scheduled).toBe(0);
   });
 });
+
+/**
+ * Autopilot hands an article over once.
+ *
+ * `unpublish()` sets the post back to DRAFT and clears `publishedAt`, so an
+ * article the customer deliberately took down is indistinguishable from one
+ * that never went live — and its topic is still `used`. The widened publish
+ * window would therefore re-schedule it within five minutes, overriding the
+ * customer. `publishedRevisionId` survives an unpublish, which makes it the
+ * durable "this has been live before" marker; `scheduledAt` does not, because
+ * `publish()` clears it.
+ */
+describe('AutopilotService.publishReadyPosts respects an unpublish', () => {
+  it('excludes posts that have been published before, in both the select and the claim', async () => {
+    const h = harness({ configs: [makeConfig({ autoPublish: true })] });
+    const qb: any = {
+      innerJoin: () => qb,
+      where: () => qb,
+      andWhere: jest.fn(() => qb),
+      orderBy: () => qb,
+      limit: () => qb,
+      select: () => qb,
+      getRawMany: jest.fn().mockResolvedValue([{ postId: 'p1' }]),
+    };
+    h.topicRepo.createQueryBuilder = jest.fn(() => qb);
+    const claimChain: any = {
+      update: () => claimChain,
+      set: () => claimChain,
+      where: () => claimChain,
+      andWhere: jest.fn(() => claimChain),
+      execute: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
+    h.postRepo.createQueryBuilder = jest.fn(() => claimChain);
+
+    await h.service.publishReadyPosts(new Date());
+
+    expect(JSON.stringify(qb.andWhere.mock.calls)).toContain('published_revision_id');
+    // The select is not a lock: the claim has to carry the same predicate, or
+    // an unpublish landing in between still gets overridden.
+    expect(JSON.stringify(claimChain.andWhere.mock.calls)).toContain('published_revision_id');
+  });
+});
