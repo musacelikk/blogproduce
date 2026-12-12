@@ -326,15 +326,25 @@ describe('autopilot topic consumption', () => {
 describe('autopilot publishing', () => {
   it('only promotes posts that finished generating', async () => {
     const h = harness({ configs: [makeConfig({ autoPublish: true })] });
-    h.topicRepo.find.mockResolvedValue([
-      makeTopic({ status: TopicIdeaStatus.USED, postId: 'post-1' }),
-    ]);
+    // The select filters on the post's status; the claim re-checks it.
+    const qb: any = {
+      innerJoin: () => qb,
+      where: () => qb,
+      andWhere: jest.fn(() => qb),
+      orderBy: () => qb,
+      limit: () => qb,
+      select: () => qb,
+      getRawMany: jest.fn().mockResolvedValue([{ postId: 'post-1' }]),
+    };
+    h.topicRepo.createQueryBuilder = jest.fn(() => qb);
 
     const result = await h.service.publishReadyPosts(new Date('2026-03-10T09:05:00Z'));
 
     expect(result.scheduled).toBe(1);
-    // The claim is conditional on DRAFT, so a post still QUEUED or GENERATING —
-    // or one that FAILED — is never published.
+    // Both halves matter: a post still QUEUED or GENERATING — or one that
+    // FAILED — is excluded by the select, and the claim is conditional on
+    // DRAFT so one that moved in between is not taken either.
+    expect(JSON.stringify(qb.andWhere.mock.calls)).toContain('p.status');
     expect(h.postRepo.createQueryBuilder).toHaveBeenCalled();
   });
 
@@ -721,5 +731,147 @@ describe('AutopilotService.runDue slot accounting', () => {
 
     expect(started).toBe(0);
     expect(h.postsService.generate).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Releasing the cadence slot means a config that cannot produce is reconsidered
+ * every hour instead of once a week. That is the point — but the refill is the
+ * one step in a tick that spends money, so it must not ride along at the same
+ * frequency.
+ *
+ * `topicsPlannedAt` was already written by `planBatch` and never read. Reading
+ * it bounds planning to one batch per cooldown however often the tick runs,
+ * and it protects the pre-existing path too: an unfillable queue (a niche the
+ * planner keeps returning nothing for) used to re-plan on every tick already.
+ */
+describe('AutopilotService topic refill throttle', () => {
+  const now = new Date('2026-12-12T09:00:00Z');
+
+  it('refills when the queue is low and nothing was planned recently', async () => {
+    const h = harness({
+      configs: [makeConfig({ lastRunAt: null, topicsPlannedAt: null })],
+      plannedCount: 0,
+      topic: null,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.planner.planBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-plan on the next tick after a recent batch', async () => {
+    const h = harness({
+      configs: [
+        makeConfig({
+          lastRunAt: null,
+          topicsPlannedAt: new Date(now.getTime() - 30 * 60 * 1000),
+        }),
+      ],
+      plannedCount: 0,
+      topic: null,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.planner.planBatch).not.toHaveBeenCalled();
+  });
+
+  it('plans again once the cooldown has passed', async () => {
+    const h = harness({
+      configs: [
+        makeConfig({
+          lastRunAt: null,
+          topicsPlannedAt: new Date(now.getTime() - 7 * 60 * 60 * 1000),
+        }),
+      ],
+      plannedCount: 0,
+      topic: null,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.planner.planBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('never refills while the queue is healthy, cooldown or not', async () => {
+    const h = harness({
+      configs: [makeConfig({ lastRunAt: null, topicsPlannedAt: null })],
+      plannedCount: 20,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.planner.planBatch).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The publish window has to contain work, not history.
+ *
+ * `publishReadyPosts` took the **oldest 50** used topics and tried to claim
+ * each one's post out of DRAFT. Used topics only accumulate, so once a config
+ * passed fifty articles the window froze over rows that were published weeks
+ * ago: every tick claimed nothing, and every new article stopped at DRAFT and
+ * stayed there. Production proved it exactly — 49 published plus one stuck
+ * job filled the window, six finished articles sat outside it, and the site's
+ * output fell to nothing on the day the fiftieth topic was consumed.
+ *
+ * So the query must select on the post's status, not scan topics and hope a
+ * claimable one falls inside an arbitrary slice.
+ */
+describe('AutopilotService.publishReadyPosts window', () => {
+  function publishHarness(readyPostIds: string[], claimAffected = 1) {
+    const h = harness({ configs: [makeConfig({ autoPublish: true })] });
+    const raw = readyPostIds.map((id) => ({ postId: id }));
+    const qb: any = {
+      innerJoin: () => qb,
+      where: () => qb,
+      andWhere: () => qb,
+      orderBy: () => qb,
+      limit: () => qb,
+      select: () => qb,
+      getRawMany: jest.fn().mockResolvedValue(raw),
+    };
+    h.topicRepo.createQueryBuilder = jest.fn(() => qb);
+    h.postRepo.createQueryBuilder = jest.fn(() => queryBuilderReturning(claimAffected));
+    return { h, qb };
+  }
+
+  it('schedules every finished article the configs produced', async () => {
+    const { h } = publishHarness(['p1', 'p2', 'p3']);
+
+    const { scheduled } = await h.service.publishReadyPosts(new Date());
+
+    expect(scheduled).toBe(3);
+  });
+
+  it('asks the database for draft posts rather than slicing topic history', async () => {
+    const { h, qb } = publishHarness(['p1']);
+
+    await h.service.publishReadyPosts(new Date());
+
+    // `find()` over topics is what froze: it could return fifty rows with
+    // nothing claimable in them.
+    expect(h.topicRepo.find).not.toHaveBeenCalled();
+    expect(qb.getRawMany).toHaveBeenCalled();
+  });
+
+  it('does nothing when no config publishes automatically', async () => {
+    const h = harness({ configs: [] });
+    h.configRepo.find = jest.fn().mockResolvedValue([]);
+
+    const { scheduled } = await h.service.publishReadyPosts(new Date());
+
+    expect(scheduled).toBe(0);
+  });
+
+  it('counts only the posts it actually claimed', async () => {
+    // A post that left DRAFT between the select and the claim is not ours.
+    const { h } = publishHarness(['p1', 'p2'], 0);
+
+    const { scheduled } = await h.service.publishReadyPosts(new Date());
+
+    expect(scheduled).toBe(0);
   });
 });

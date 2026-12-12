@@ -1,7 +1,7 @@
 import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, IsNull, Not } from 'typeorm';
+import { Repository } from 'typeorm';
 import { AutopilotConfig } from '../entities/autopilot-config.entity';
 import { TopicIdea, TopicIdeaStatus } from '../entities/topic-idea.entity';
 import { Post, PostStatus, PostLanguage } from '../entities/post.entity';
@@ -26,6 +26,12 @@ const MAX_ENQUEUE_ATTEMPTS = 3;
 
 /** Bounds how much work one cron tick can start, whatever the number of configs. */
 const MAX_CONFIGS_PER_TICK = 10;
+
+/** Planning costs a provider call, so it runs at most this often per config. */
+const PLAN_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+/** Articles moved to SCHEDULED per tick. The tick runs every five minutes. */
+const PUBLISH_BATCH = 50;
 
 @Injectable()
 export class AutopilotService {
@@ -337,8 +343,14 @@ export class AutopilotService {
 
     // Refill the topic queue before taking from it, so a run is never skipped
     // just because the queue happened to empty.
+    //
+    // Throttled, because planning is the one step in a tick that costs money
+    // and a failed run now releases its cadence slot — so an unfillable queue
+    // would otherwise buy a planner call every hour, forever. `planBatch`
+    // already recorded `topicsPlannedAt`; this is the read that gives it a
+    // purpose.
     const planned = await this.planner.plannedCount(config.id);
-    if (planned <= REFILL_THRESHOLD) {
+    if (planned <= REFILL_THRESHOLD && this.mayPlan(config, now)) {
       await this.planner
         .planBatch(config)
         .catch((err) =>
@@ -428,26 +440,40 @@ export class AutopilotService {
     });
     if (!autoConfigs.length) return { scheduled: 0 };
 
-    const used = await this.topicRepository.find({
-      where: {
-        configId: In(autoConfigs.map((c) => c.id)),
-        status: TopicIdeaStatus.USED,
-        postId: Not(IsNull()),
-      },
-      order: { usedAt: 'ASC' },
-      take: 50,
-    });
-    if (!used.length) return { scheduled: 0 };
+    // The window has to hold *claimable* rows. This used to take the oldest 50
+    // used topics and try each one's post, but used topics only accumulate —
+    // so past fifty articles the window froze over rows published weeks ago,
+    // every tick claimed nothing, and each new article stopped at DRAFT
+    // forever. Production showed it precisely: 49 published posts plus one
+    // stuck job filled the slice while six finished articles sat outside it.
+    //
+    // Joining to the post and filtering on DRAFT means the limit bounds work,
+    // not history. The topic join is what keeps the scope to autopilot's own
+    // articles — selecting drafts by workspace would publish ones the customer
+    // deliberately left unfinished.
+    const ready: Array<{ postId: string }> = await this.topicRepository
+      .createQueryBuilder('t')
+      .innerJoin(Post, 'p', 'p.id = t.post_id')
+      .where('t.config_id IN (:...configIds)', { configIds: autoConfigs.map((c) => c.id) })
+      .andWhere('t.status = :used', { used: TopicIdeaStatus.USED })
+      .andWhere('p.status = :draft', { draft: PostStatus.DRAFT })
+      .orderBy('t.used_at', 'ASC')
+      .limit(PUBLISH_BATCH)
+      .select('t.post_id', 'postId')
+      .getRawMany();
+
+    if (!ready.length) return { scheduled: 0 };
 
     let scheduled = 0;
-    for (const topic of used) {
-      // Only a post the worker has finished (DRAFT) is eligible. QUEUED or
-      // GENERATING means generation is still in flight; FAILED stays untouched.
+    for (const row of ready) {
+      // Still conditional on DRAFT: the select is not a lock, and the post may
+      // have been published or edited in between. QUEUED or GENERATING means
+      // generation is still in flight; FAILED stays untouched.
       const claim = await this.postRepository
         .createQueryBuilder()
         .update(Post)
         .set({ status: PostStatus.SCHEDULED, scheduledAt: now })
-        .where('id = :id', { id: topic.postId })
+        .where('id = :id', { id: row.postId })
         .andWhere('status = :draft', { draft: PostStatus.DRAFT })
         .execute();
 
@@ -463,6 +489,12 @@ export class AutopilotService {
   // ----------------------------------------------------------------- helpers
 
   /** Even spacing derived from the weekly target. 2/week → every 3.5 days. */
+  /** One planning batch per cooldown, however often the tick runs. */
+  private mayPlan(config: AutopilotConfig, now: Date): boolean {
+    if (!config.topicsPlannedAt) return true;
+    return now.getTime() - new Date(config.topicsPlannedAt).getTime() >= PLAN_COOLDOWN_MS;
+  }
+
   /**
    * Hand the cadence slot back after a run that started nothing.
    *

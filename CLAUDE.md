@@ -180,6 +180,21 @@ without that key still publishes, just without pictures.
 webhook. A second publish path would have to reimplement both guarantees. Only a `DRAFT` post is
 eligible, so a post still `QUEUED`/`GENERATING`, or one that `FAILED`, is never published.
 
+**The publish window selects on the post, not on topic history.** `publishReadyPosts` used to take
+the oldest 50 *used topics* and try to claim each one's post out of `DRAFT`. Used topics only
+accumulate, so once a config passed fifty articles the window froze over rows published weeks
+earlier: every five-minute tick claimed nothing, and every new article stopped at `DRAFT` and
+stayed there. Production showed it exactly — 49 published posts plus one stuck job filled the
+slice, six finished articles sat outside it, and the site's output collapsed on the day the
+fiftieth topic was consumed. The query now joins the post and filters on `DRAFT`, so the limit
+bounds *work* rather than history. Keep the topic join: selecting drafts by workspace instead
+would publish ones the customer deliberately left unfinished.
+
+**Topic refills are throttled** on `topicsPlannedAt` (6 hours). Planning is the one step in a tick
+that costs a provider call, and because a failed run now releases its cadence slot, an unfillable
+queue would otherwise buy one planner call every hour forever. The column was already written by
+`planBatch` and never read.
+
 **Two controllers, two principals.** `AutopilotController` (`/autopilot/*`, `JwtAuthGuard`) checks
 the signed-in user against the site's workspace owner. `AutopilotApiController` (`/api/v1/sites/*`,
 `ApiKeyGuard`) has no user at all — only an organization + project — so it authorizes through
@@ -263,7 +278,13 @@ on every tier. Those are the assertions that break if someone edits a price care
 
 ### Mail and operator alerts (`backend/src/mail/`)
 
-`MailService` is **the only place SMTP is configured**. `AuthService` used to build its own
+`MailService` is **the only place SMTP is configured**, and it requires TLS: `secure` is derived
+from port 465 as well as `SMTP_SECURE`, and `requireTLS` is set on the STARTTLS ports. Without it
+nodemailer continues in the clear when a server does not advertise STARTTLS, and what travels here
+is the SMTP password and password-reset tokens. Every stage carries a timeout, because the worker
+calls this from its failure path — a send that hangs there holds the path open, the SQS message is
+never deleted, and the job is redelivered as duplicated generation work. `ProviderAlertService`
+bounds the whole send again on top of that. `AuthService` used to build its own
 transporter inline for password resets; a second copy is a second place to get the host, port, TLS
 flag and missing-credential case right, and the failure mode is mail that silently never arrives.
 It also holds the transporter rather than rebuilding one per message, since nodemailer pools

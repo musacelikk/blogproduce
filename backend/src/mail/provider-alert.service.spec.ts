@@ -147,3 +147,39 @@ describe('ProviderAlertService', () => {
     expect(sent[0].html).toContain('gpt-4o-mini');
   });
 });
+
+/**
+ * The alert runs inside the worker's catch block, before the message is
+ * deleted from SQS. A send that hangs therefore does not just delay an email —
+ * it holds the failure path open until the visibility timeout expires and the
+ * job is redelivered, turning one unreachable mail server into duplicated
+ * generation work.
+ */
+describe('ProviderAlertService send timeout', () => {
+  it('gives up on a hanging send instead of holding the worker', async () => {
+    jest.useFakeTimers();
+    const { service, mail } = build();
+    mail.send.mockImplementation(() => new Promise(() => undefined)); // never settles
+
+    const pending = service.reportGenerationFailure(new Error('insufficient_quota'));
+    jest.advanceTimersByTime(20_000);
+
+    await expect(pending).resolves.toBeUndefined();
+    jest.useRealTimers();
+  });
+
+  it('does not start the cooldown on a timed-out send', async () => {
+    jest.useFakeTimers();
+    const { service, mail } = build();
+    mail.send.mockImplementationOnce(() => new Promise(() => undefined));
+
+    const first = service.reportGenerationFailure(new Error('insufficient_quota'));
+    jest.advanceTimersByTime(20_000);
+    await first;
+
+    jest.useRealTimers();
+    // The first alert never demonstrably went out, so the second must try.
+    await service.reportGenerationFailure(new Error('insufficient_quota'));
+    expect(mail.send).toHaveBeenCalledTimes(2);
+  });
+});

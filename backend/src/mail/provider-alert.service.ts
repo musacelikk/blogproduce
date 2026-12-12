@@ -2,6 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { MailService } from './mail.service';
 
+/**
+ * The alert runs on the worker's failure path, so it is bounded end to end —
+ * see the comment at the call site.
+ */
+const SEND_TIMEOUT_MS = 15_000;
+
 /** Six hours. Long enough that a dead key is one mail, short enough to re-nag. */
 const DEFAULT_COOLDOWN_MINUTES = 360;
 
@@ -89,11 +95,20 @@ export class ProviderAlertService {
 
       if (!this.shouldSend(reason, now)) return;
 
-      const sent = await this.mail.send({
-        to,
-        subject: `BlogProduce — AI sağlayıcı kredisi tükendi (${reason})`,
-        html: this.body(reason, message, now, context),
-      });
+      // Hard ceiling on the whole send. The caller is the worker's failure
+      // path: if this hangs, the SQS message is never deleted, the visibility
+      // timeout expires and the job is redelivered — one unreachable mail
+      // server would turn into duplicated generation work. The transporter
+      // carries its own timeouts; this bounds the call even if it is
+      // misconfigured or a future transport forgets them.
+      const sent = await withTimeout(
+        this.mail.send({
+          to,
+          subject: `BlogProduce — AI sağlayıcı kredisi tükendi (${reason})`,
+          html: this.body(reason, message, now, context),
+        }),
+        SEND_TIMEOUT_MS,
+      );
 
       // Only a mail that actually went out starts the cooldown; otherwise an
       // SMTP outage would silence the alert for six hours.
@@ -172,4 +187,24 @@ function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/**
+ * Resolves false rather than rejecting on timeout: a send that did not finish
+ * in time has not demonstrably gone out, so it must not start the cooldown.
+ */
+async function withTimeout(promise: Promise<boolean>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+        // Never hold the process open for a notification timer.
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
