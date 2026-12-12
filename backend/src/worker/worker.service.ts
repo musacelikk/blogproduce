@@ -17,6 +17,7 @@ import { UsageService } from '../usage/usage.service';
 import { BlogGeneratorService, BlogGenerationResult } from '../ai/blog-generator.service';
 import { BillingService } from '../billing/billing.service';
 import { LlmRefusalError } from '../ai/llm.service';
+import { ProviderAlertService } from '../mail/provider-alert.service';
 
 @Injectable()
 export class WorkerService {
@@ -49,6 +50,7 @@ export class WorkerService {
     private usageService: UsageService,
     private billingService: BillingService,
     private blogGenerator: BlogGeneratorService,
+    private readonly providerAlerts: ProviderAlertService,
   ) {
     // Get region from config or parse from queue URL
     let region = this.configService.get<string>('AWS_REGION');
@@ -337,6 +339,15 @@ export class WorkerService {
       // SQS tracks delivery attempts for us; retrying is simply "do not delete".
       const receiveCount = parseInt(message.Attributes?.ApproximateReceiveCount || '1', 10);
       const { message: finalErrorMessage, retryable } = this.classifyError(error, errorMessage);
+
+      // If the providers are refusing our calls for billing reasons, every job
+      // on the queue is about to fail the same way — tell the operator once,
+      // on the first refusal, not after the retries are exhausted. Awaited so
+      // the alert is not cut off by the process exiting, but it cannot throw.
+      await this.providerAlerts.reportGenerationFailure(error, new Date(), {
+        postId: body.postId,
+        jobId: body.jobId,
+      });
       const exhausted = receiveCount >= this.maxReceiveCount;
 
       if (retryable && !exhausted) {

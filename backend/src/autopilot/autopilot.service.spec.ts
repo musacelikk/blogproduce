@@ -10,11 +10,19 @@ import { TopicIdea, TopicIdeaStatus } from '../entities/topic-idea.entity';
  * Those are the failures that cost real money.
  */
 
-/** Mocks the `createQueryBuilder().update()...execute()` chain, returning `affected`. */
-function queryBuilderReturning(affected: number) {
+/**
+ * Mocks the `createQueryBuilder().update()...execute()` chain, returning
+ * `affected`. Every `set()` payload is recorded on the shared `sets` array so
+ * a test can assert what a conditional UPDATE actually wrote — the claim and
+ * its release both go through this chain rather than `repo.update()`.
+ */
+function queryBuilderReturning(affected: number, sets: any[] = []) {
   const chain: any = {
     update: () => chain,
-    set: () => chain,
+    set: (payload: any) => {
+      sets.push(payload);
+      return chain;
+    },
     where: () => chain,
     andWhere: () => chain,
     execute: jest.fn().mockResolvedValue({ affected }),
@@ -89,14 +97,19 @@ function harness(
 ): Harness {
   const configs = opts.configs ?? [makeConfig()];
 
+  const configQbSets: any[] = [];
+
   const configRepo = {
+    configQbSets,
     find: jest.fn().mockResolvedValue(configs),
     findOne: jest.fn().mockResolvedValue(configs[0] ?? null),
     update: jest.fn().mockResolvedValue({ affected: 1 }),
     increment: jest.fn().mockResolvedValue({ affected: 1 }),
     save: jest.fn((c: any) => Promise.resolve(c)),
     create: jest.fn((c: any) => c),
-    createQueryBuilder: jest.fn(() => queryBuilderReturning(opts.claimAffected ?? 1)),
+    createQueryBuilder: jest.fn(() =>
+      queryBuilderReturning(opts.claimAffected ?? 1, configQbSets),
+    ),
   };
 
   const topicRepo = {
@@ -633,5 +646,80 @@ describe('buildContext', () => {
     expect(buildContext(makeTopic(), makeConfig({ promotion: '   ' }))).not.toContain(
       'Tanıtılacak',
     );
+  });
+});
+
+/**
+ * A failed run must not consume its cadence slot.
+ *
+ * `runDue` claims a config by writing `lastRunAt = now` before doing the work,
+ * which is what stops two processes starting the same article. But the claim
+ * was never released when no article actually started — so a quota error, an
+ * empty topic queue or a provider outage pushed the config a **whole interval**
+ * into the future. At the default one post per week that is seven days of
+ * silence bought by one transient failure, and the site simply stops posting.
+ *
+ * runOne's own comment already promised "it is retried on the next tick"; this
+ * is what makes that true.
+ */
+describe('AutopilotService.runDue slot accounting', () => {
+  const lastWeek = new Date('2026-12-01T09:00:00Z');
+  const now = new Date('2026-12-12T09:00:00Z');
+
+  it('keeps the slot when an article is actually started', async () => {
+    const h = harness({ configs: [makeConfig({ postsPerWeek: 1, lastRunAt: lastWeek })] });
+
+    const { started } = await h.service.runDue(now);
+
+    expect(started).toBe(1);
+    // One write only: the claim. Nothing hands the slot back.
+    expect(h.configRepo.configQbSets).toEqual([{ lastRunAt: now }]);
+  });
+
+  it('releases the slot when generation fails, so the next tick retries', async () => {
+    const h = harness({
+      configs: [makeConfig({ postsPerWeek: 1, lastRunAt: lastWeek })],
+      generateImpl: jest.fn().mockRejectedValue(new ForbiddenException('Token bakiyeniz yetersiz.')),
+    });
+
+    const { started } = await h.service.runDue(now);
+
+    expect(started).toBe(0);
+    expect(h.configRepo.configQbSets).toEqual([{ lastRunAt: now }, { lastRunAt: lastWeek }]);
+  });
+
+  it('releases the slot when the topic queue is empty', async () => {
+    const h = harness({
+      configs: [makeConfig({ postsPerWeek: 1, lastRunAt: lastWeek })],
+      topic: null,
+      plannedCount: 0,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.configRepo.configQbSets).toEqual([{ lastRunAt: now }, { lastRunAt: lastWeek }]);
+  });
+
+  it('releases the slot back to null for a config that has never run', async () => {
+    const h = harness({
+      configs: [makeConfig({ postsPerWeek: 1, lastRunAt: null })],
+      topic: null,
+    });
+
+    await h.service.runDue(now);
+
+    expect(h.configRepo.configQbSets).toEqual([{ lastRunAt: now }, { lastRunAt: null }]);
+  });
+
+  it('still refuses to run a config that is not yet due', async () => {
+    // The release must not turn the cadence into "every hour": a config that
+    // succeeded an hour ago is not due again until its interval has passed.
+    const anHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+    const h = harness({ configs: [makeConfig({ postsPerWeek: 1, lastRunAt: anHourAgo })] });
+
+    const { started } = await h.service.runDue(now);
+
+    expect(started).toBe(0);
+    expect(h.postsService.generate).not.toHaveBeenCalled();
   });
 });

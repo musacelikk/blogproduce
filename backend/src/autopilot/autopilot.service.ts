@@ -269,6 +269,7 @@ export class AutopilotService {
       if (config.lastRunAt && config.lastRunAt > dueBefore) continue;
 
       // Claim. Only one process gets affected=1, so the article is started once.
+      const previousLastRunAt = config.lastRunAt ?? null;
       const claim = await this.configRepository
         .createQueryBuilder()
         .update(AutopilotConfig)
@@ -280,13 +281,29 @@ export class AutopilotService {
 
       if ((claim.affected ?? 0) === 0) continue;
 
+      // The claim has to be written before the work — that is what stops a
+      // second process starting the same article. But it must be given back
+      // when no article actually started, or a transient failure costs a whole
+      // cadence interval: at one post per week, one quota error buys seven days
+      // of silence and the site simply stops posting. Releasing it means the
+      // next hourly tick retries, which is what `runOne` already claims to do.
+      //
+      // Retrying costs nothing it should not: `generate()` goes through
+      // `authorizeGeneration()`, so an exhausted plan is refused before any
+      // provider call.
+      let didStart = false;
       try {
-        const didStart = await this.runOne(config, now);
-        if (didStart) started++;
+        didStart = await this.runOne(config, now);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         this.logger.error(`Otopilot çalışması başarısız (config ${config.id}): ${message}`);
         await this.configRepository.update({ id: config.id }, { lastError: message });
+      }
+
+      if (didStart) {
+        started++;
+      } else {
+        await this.releaseSlot(config, previousLastRunAt, now);
       }
     }
 
@@ -446,6 +463,38 @@ export class AutopilotService {
   // ----------------------------------------------------------------- helpers
 
   /** Even spacing derived from the weekly target. 2/week → every 3.5 days. */
+  /**
+   * Hand the cadence slot back after a run that started nothing.
+   *
+   * Conditional on `last_run_at` still holding the timestamp this tick wrote,
+   * so a run that overlapped with another process — or with the customer
+   * pressing "run now" — cannot rewind a claim that is not ours.
+   */
+  private async releaseSlot(
+    config: AutopilotConfig,
+    previousLastRunAt: Date | null,
+    claimedAt: Date,
+  ): Promise<void> {
+    try {
+      await this.configRepository
+        .createQueryBuilder()
+        .update(AutopilotConfig)
+        .set({ lastRunAt: previousLastRunAt })
+        .where('id = :id', { id: config.id })
+        .andWhere('last_run_at = :claimedAt', { claimedAt })
+        .execute();
+      config.lastRunAt = previousLastRunAt as AutopilotConfig['lastRunAt'];
+    } catch (err) {
+      // Losing the release only delays the next attempt by one interval; it
+      // must never take down the tick for the configs still queued behind it.
+      this.logger.warn(
+        `Otopilot slotu geri verilemedi (config ${config.id}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   private intervalFor(config: AutopilotConfig): number {
     const perWeek = Math.max(1, Math.min(config.postsPerWeek || 1, 14));
     return Math.floor(WEEK_MS / perWeek);

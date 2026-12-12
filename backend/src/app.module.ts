@@ -28,6 +28,7 @@ import { ActivityLogInterceptor } from './common/interceptors/activity-log.inter
 import { PiiSanitizationInterceptor } from './common/interceptors/pii-sanitization.interceptor';
 import { RequestIdInterceptor } from './common/interceptors/request-id.interceptor';
 import { StructuredLoggingInterceptor } from './common/interceptors/structured-logging.interceptor';
+import { MailModule } from './mail/mail.module';
 
 /**
  * The API process's module graph.
@@ -43,6 +44,7 @@ import { StructuredLoggingInterceptor } from './common/interceptors/structured-l
       isGlobal: true,
       envFilePath: '.env',
     }),
+    MailModule,
     ThrottlerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

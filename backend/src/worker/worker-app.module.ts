@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { DatabaseModule } from '../database/database.module';
 import { buildTypeOrmOptions } from '../database/typeorm.config';
 import { WorkerModule } from './worker.module';
+import { MailModule } from '../mail/mail.module';
 
 /**
  * The worker process's root module.
@@ -32,6 +33,7 @@ import { WorkerModule } from './worker.module';
       isGlobal: true,
       envFilePath: '.env',
     }),
+    MailModule,
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       // 'worker' only narrows the connection pool — see typeorm.config.ts.

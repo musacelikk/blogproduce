@@ -57,6 +57,10 @@ Required env: `backend/.env` needs `DATABASE_URL` (or `DB_*`), `JWT_SECRET`, `OP
 `AUTOPILOT_ENABLED=false` stops every autopilot config at once; anything else (including unset)
 leaves autopilot running, though each config still defaults to `enabled = false`.
 
+`ALERT_EMAIL` (falling back to `ADMIN_EMAIL`, then `SMTP_USER`) receives operational alerts —
+today, "the AI provider stopped accepting our calls". `AI_ALERT_COOLDOWN_MINUTES` bounds how often
+the same alert repeats (default 360). Without SMTP configured the alert degrades to a log line.
+
 **Hosting cost levers.** Both processes are billed on observed memory, so:
 
 - **The heap cap is baked into the entrypoints**, not left to a dashboard variable:
@@ -143,6 +147,16 @@ what customers are paying a tier for.
 **Autopilot adds no generation path of its own.** It calls `PostsService.generate()`, so it passes
 through the same `authorizeGeneration()` gate, slug uniquing and workspace→org/project bridge as a
 dashboard request. A config can therefore never generate beyond the owner's plan.
+
+**A failed run must give its cadence slot back.** `runDue` claims a config by writing
+`lastRunAt = now` *before* doing the work — that is what stops two instances starting the same
+article — and `releaseSlot` restores the previous value whenever `runOne` starts nothing. Without
+the release a quota error, an empty topic queue or a provider outage pushed the config a whole
+interval into the future: at the default one post per week, one transient failure bought seven days
+of silence and the site simply stopped posting. The release is conditional on `last_run_at` still
+holding the timestamp this tick wrote, so it can never rewind someone else's claim, and retrying
+costs nothing it should not — `generate()` goes through `authorizeGeneration()`, so an exhausted
+plan is refused before any provider call.
 
 Three independent spend limits, because cadence alone is not a budget:
 - `posts_per_week` spaces runs (`7 / postsPerWeek` days between them).
@@ -246,6 +260,32 @@ subscriptions live during that month precisely so a historical margin compares l
 Tests in `billing.service.spec.ts` assert the economics rather than the plumbing: every paid plan
 must stay above a 60% gross margin at 100% allowance usage, and token packs must sell above cost
 on every tier. Those are the assertions that break if someone edits a price carelessly.
+
+### Mail and operator alerts (`backend/src/mail/`)
+
+`MailService` is **the only place SMTP is configured**. `AuthService` used to build its own
+transporter inline for password resets; a second copy is a second place to get the host, port, TLS
+flag and missing-credential case right, and the failure mode is mail that silently never arrives.
+It also holds the transporter rather than rebuilding one per message, since nodemailer pools
+connections per transporter. `send()` never throws and returns whether the mail went out — a
+notification must not fail the operation that triggered it, but a caller keeping a cooldown has to
+know the difference between sent and swallowed.
+
+`ProviderAlertService` emails the operator when **our** provider account stops accepting calls.
+Neither OpenAI nor Anthropic exposes a credit balance to read, so detection is necessarily
+reactive: the first refusal is the signal. It is read narrowly on purpose — a *customer* spending
+their plan allowance is the product working, and those refusals are raised by `authorizeGeneration()`
+in Turkish, so `CUSTOMER_LIMIT_PATTERNS` excludes them. Mailing the operator about routine customer
+limits would train them to ignore the alert that means every generation is failing. A dead key
+fails every message on the queue, so the alert is rate-limited per reason; the cooldown is
+in-memory and per-process, which costs at most one duplicate mail across a deploy and saves a
+table, an entity and a migration for a notification timer. It only starts the cooldown when the
+mail actually went out.
+
+`MailModule` is `@Global()` and registered in **both** root modules. The worker boots
+`WorkerAppModule`, so a provider it injects that is only reachable from `AppModule` is not a
+degraded feature — it is a boot failure, which on the deploy platform is a crash loop.
+`worker-alerts.wiring.spec.ts` asserts the registration by reflection and fails when it is removed.
 
 ### Image uploads (`backend/src/assets/`, `backend/src/storage/`)
 

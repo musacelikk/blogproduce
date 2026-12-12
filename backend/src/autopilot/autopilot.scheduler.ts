@@ -5,10 +5,14 @@ import { AutopilotService } from './autopilot.service';
 /**
  * Autopilot's clock.
  *
- * Both crons run in the API *and* the worker process, because both bootstrap
- * the full `AppModule`. Neither method may assume it is alone: `runDue` claims
- * each config with a conditional UPDATE and `publishReadyPosts` claims each
- * post the same way, so a doubled tick is a no-op rather than a double spend.
+ * Both crons run in the API process only — the worker boots `WorkerAppModule`,
+ * which does not import this module. Neither method may assume it is alone
+ * even so: the API itself may run more than one instance. `runDue` claims each
+ * config with a conditional UPDATE and `publishReadyPosts` claims each post the
+ * same way, so a doubled tick is a no-op rather than a double spend.
+ *
+ * `runDue` also gives the claim *back* when no article started, so a quota
+ * error costs one hour rather than a whole cadence interval.
  *
  * Hourly is deliberate. Cadence is measured in days, so a tighter schedule
  * would only add idle queries — and these crons are the reason autopilot needs

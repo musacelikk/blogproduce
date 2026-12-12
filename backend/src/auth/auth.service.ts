@@ -12,7 +12,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, MoreThan } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { randomBytes } from 'crypto';
-import * as nodemailer from 'nodemailer';
 import { User, UserRole } from '../entities/user.entity';
 import { RefreshToken } from '../entities/refresh-token.entity';
 import { LoginDto } from './dto/login.dto';
@@ -22,6 +21,7 @@ import { WorkspacesService } from '../workspaces/workspaces.service';
 import { BillingService } from '../billing/billing.service';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
+import { MailService } from '../mail/mail.service';
 
 @Injectable()
 export class AuthService {
@@ -35,6 +35,7 @@ export class AuthService {
     @Inject(forwardRef(() => WorkspacesService))
     private workspacesService: WorkspacesService,
     private billingService: BillingService,
+    private readonly mailService: MailService,
   ) {}
 
   private generateRefreshToken(): string {
@@ -45,34 +46,19 @@ export class AuthService {
     return randomBytes(32).toString('hex');
   }
 
+  /**
+   * Transport comes from `MailService`, which is the only place SMTP is
+   * configured; this method owns the template and nothing else. It used to
+   * build its own transporter, and a second copy of the host/port/TLS
+   * handling is a second place for mail to silently stop arriving.
+   */
   private async sendPasswordResetEmail(email: string, token: string): Promise<void> {
-    const host = this.configService.get<string>('SMTP_HOST');
-    const port = this.configService.get<number>('SMTP_PORT') || 587;
-    const user = this.configService.get<string>('SMTP_USER');
-    const pass = this.configService.get<string>('SMTP_PASS');
-    const from = this.configService.get<string>('SMTP_FROM') || this.configService.get<string>('SMTP_USER');
-    const secure = this.configService.get<string>('SMTP_SECURE') === 'true';
-
-    if (!host || !user || !pass) {
-      console.error('SMTP configuration is missing. Please set SMTP_HOST, SMTP_USER, SMTP_PASS in env.');
-      return;
-    }
-
-    const transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure,
-      auth: {
-        user,
-        pass,
-      },
-    });
-
     const frontendUrl = this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000';
     const resetUrl = `${frontendUrl}/reset-password?token=${token}`;
 
-    const mailOptions = {
-      from,
+    // Sending never throws: the caller returns the same generic message either
+    // way, so an enumeration oracle is not opened by a mail failure.
+    await this.mailService.send({
       to: email,
       subject: 'Şifre Sıfırlama Talebi - BlogProduce',
       html: `
@@ -88,14 +74,7 @@ export class AuthService {
         <p>Bu bağlantı 1 saat sonra geçerliliğini yitirecektir. Bu isteği siz yapmadıysanız bu e-postayı yok sayabilirsiniz.</p>
         <p>BlogProduce Ekibi</p>
       `,
-    };
-
-    try {
-      await transporter.sendMail(mailOptions);
-    } catch (error) {
-      console.error('Failed to send password reset email:', error);
-      // Kullanıcıya yine de genel bir başarı mesajı döneceğiz, güvenlik için hata detayı göstermiyoruz
-    }
+    });
   }
 
   private async createRefreshToken(user: User): Promise<RefreshToken> {
