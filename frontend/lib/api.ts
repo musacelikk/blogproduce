@@ -771,6 +771,24 @@ export async function publishPost(id: string, revisionId?: string): Promise<Post
  * The backend replays the stored GenerationJob, so the retry is the same
  * article — not a fresh one the customer would pay for twice.
  */
+/**
+ * Grant subscription time to a user, admin only.
+ *
+ * Payment is bank transfer, so there is no gateway and no callback — this is
+ * how an operator puts time on an account. It stacks onto whatever the
+ * customer has left and is recorded against the admin who did it.
+ */
+export async function extendUserSubscription(
+  userId: string,
+  body: { days: number; planId?: string; note?: string },
+): Promise<{ id: string; expiresAt: string; planId: string }> {
+  const response = await apiRequest(`/billing/admin/users/${userId}/extend-subscription`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  return response.data || response;
+}
+
 export async function retryPost(id: string): Promise<{ jobId: string; postId: string; status: string }> {
   const response = await apiRequest(`/posts/${id}/retry`, { method: 'POST' });
   return response.data || response;

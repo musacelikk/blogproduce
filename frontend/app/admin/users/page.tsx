@@ -14,6 +14,7 @@ import {
   Eye,
   Edit,
   X,
+  CalendarPlus,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input, fieldClasses } from '@/components/ui/input';
@@ -38,6 +39,7 @@ import {
   getAdminUserById,
   getAdminPlans,
   updateAdminUserPlan,
+  extendUserSubscription,
   type AdminUser,
   type PlanDefinition,
 } from '@/lib/api';
@@ -57,6 +59,14 @@ export default function AdminUsersPage() {
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [editFormData, setEditFormData] = useState<{ name: string; email: string; role: 'user' | 'admin'; password?: string; planId?: string | null } | null>(null);
   const [plans, setPlans] = useState<PlanDefinition[]>([]);
+  const [extendingUser, setExtendingUser] = useState<AdminUser | null>(null);
+  const [extendForm, setExtendForm] = useState<{ days: string; planId: string; note: string }>({
+    days: '30',
+    planId: '',
+    note: '',
+  });
+  const [extendBusy, setExtendBusy] = useState(false);
+  const [extendResult, setExtendResult] = useState<string | null>(null);
 
   useEffect(() => {
     loadUsers();
@@ -95,6 +105,39 @@ export default function AdminUsersPage() {
       alert(err instanceof Error ? err.message : 'Rol güncellenirken bir hata oluştu');
     } finally {
       setActionLoading(null);
+    }
+  };
+
+  /**
+   * Put time on an account. Bank transfer has no gateway and no callback, so
+   * this is the only way to serve a customer who paid another way, or to make
+   * good on an outage. The backend stacks it onto whatever time is left and
+   * records the grant against this admin — the dialog only collects intent.
+   */
+  const handleExtend = async () => {
+    if (!extendingUser) return;
+    const days = Number(extendForm.days);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) {
+      setExtendResult('Gün sayısı 1 ile 3650 arasında bir tam sayı olmalı.');
+      return;
+    }
+    setExtendBusy(true);
+    setExtendResult(null);
+    try {
+      const subscription = await extendUserSubscription(extendingUser.id, {
+        days,
+        planId: extendForm.planId || undefined,
+        note: extendForm.note || undefined,
+      });
+      const until = subscription.expiresAt
+        ? new Date(subscription.expiresAt).toLocaleDateString('tr-TR')
+        : '—';
+      setExtendResult(`${days} gün eklendi. Yeni bitiş: ${until}`);
+      await loadUsers();
+    } catch (err) {
+      setExtendResult(err instanceof Error ? err.message : 'Süre eklenirken bir hata oluştu');
+    } finally {
+      setExtendBusy(false);
     }
   };
 
@@ -372,6 +415,23 @@ export default function AdminUsersPage() {
                         variant="ghost"
                         size="icon"
                         onClick={() => {
+                          setExtendingUser(user);
+                          setExtendForm({
+                            days: '30',
+                            planId: (user as any).planId || '',
+                            note: '',
+                          });
+                          setExtendResult(null);
+                        }}
+                        aria-label="Abonelik süresi ekle"
+                        title="Abonelik süresi ekle"
+                      >
+                        <CalendarPlus className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => {
                           window.location.href = `/admin/users/${user.id}/activity`;
                         }}
                         aria-label="Aktiviteleri Görüntüle"
@@ -435,6 +495,102 @@ export default function AdminUsersPage() {
       )}
 
       {/* Edit User Modal */}
+      {extendingUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-border bg-card p-6 shadow-lg">
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-foreground">Abonelik süresi ekle</h2>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {extendingUser.name} — {extendingUser.email}
+                </p>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => setExtendingUser(null)}
+                aria-label="Kapat"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-foreground">Gün</label>
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {[7, 30, 90, 180, 365].map((preset) => (
+                    <Button
+                      key={preset}
+                      type="button"
+                      variant={extendForm.days === String(preset) ? 'default' : 'outline'}
+                      size="sm"
+                      onClick={() => setExtendForm((f) => ({ ...f, days: String(preset) }))}
+                    >
+                      {preset} gün
+                    </Button>
+                  ))}
+                </div>
+                <Input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={extendForm.days}
+                  onChange={(e) => setExtendForm((f) => ({ ...f, days: e.target.value }))}
+                />
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  Kalan süreye eklenir, sıfırlanmaz.
+                </p>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-foreground">Plan</label>
+                <select
+                  className={fieldClasses}
+                  value={extendForm.planId}
+                  onChange={(e) => setExtendForm((f) => ({ ...f, planId: e.target.value }))}
+                >
+                  <option value="">Mevcut planı koru</option>
+                  {plans.map((plan) => (
+                    <option key={plan.id} value={plan.id}>
+                      {plan.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-foreground">
+                  Not <span className="text-muted-foreground">(kayda geçer)</span>
+                </label>
+                <Input
+                  placeholder="Örn. havale elden alındı, kesinti telafisi"
+                  value={extendForm.note}
+                  onChange={(e) => setExtendForm((f) => ({ ...f, note: e.target.value }))}
+                  maxLength={500}
+                />
+              </div>
+
+              {extendResult && (
+                <div className="rounded-lg border border-border bg-surface-raised p-3 text-sm text-foreground">
+                  {extendResult}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setExtendingUser(null)}>
+                Kapat
+              </Button>
+              <Button onClick={handleExtend} disabled={extendBusy}>
+                {extendBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <CalendarPlus className="h-4 w-4" />}
+                Süre ekle
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {editingUser && editFormData && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/40 p-4">
           <div className="flex w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-elevated">

@@ -17,6 +17,7 @@ import { CostAnalysisService } from './cost-analysis.service';
 import { TIER_DEFINITIONS } from './model-tiers';
 import { ProjectPlanDto } from './dto/project-plan.dto';
 import { GrantTokensDto } from './dto/grant-tokens.dto';
+import { ExtendSubscriptionDto } from './dto/extend-subscription.dto';
 import { CreatePaymentRequestDto } from './dto/create-payment-request.dto';
 import { ReviewPaymentDto } from './dto/review-payment.dto';
 
@@ -158,6 +159,34 @@ export class BillingController {
         monthlyPrice: dto.monthlyPrice,
         tier: dto.tier,
       }),
+    };
+  }
+
+  /**
+   * Grant subscription time by hand.
+   *
+   * Payment is bank transfer, so there is no gateway and no callback — an
+   * operator has to be able to put time on an account directly. It stacks onto
+   * whatever the customer still has, and writes a zero-amount payment row
+   * naming this admin, so a comp is as traceable as a sale.
+   */
+  @Post('admin/users/:userId/extend-subscription')
+  @Roles(UserRole.ADMIN)
+  async extendSubscription(
+    @Param('userId') userId: string,
+    @Body() dto: ExtendSubscriptionDto,
+    @CurrentUser() admin: User,
+  ) {
+    const subscription = await this.billingService.extendSubscription(userId, {
+      days: dto.days,
+      planId: dto.planId,
+      adminId: admin.id,
+      note: dto.note,
+    });
+    return {
+      success: true,
+      message: `${dto.days} gün eklendi. Yeni bitiş: ${subscription.expiresAt?.toLocaleDateString('tr-TR')}`,
+      data: subscription,
     };
   }
 

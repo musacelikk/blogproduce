@@ -7,7 +7,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, IsNull, Not, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, IsNull, Not, Repository } from 'typeorm';
+import { randomBytes } from 'crypto';
 import { User } from '../entities/user.entity';
 import { PlanDefinition } from '../entities/plan-definition.entity';
 import {
@@ -57,6 +58,9 @@ const FREE_FALLBACK = {
   defaultTier: ModelTier.STANDARD,
   maxWorkspaces: 1 as number | 'unlimited',
 };
+
+/** Ten years. A grant beyond this is a typo, not a decision. */
+const MAX_GRANT_DAYS = 3650;
 
 @Injectable()
 export class BillingService {
@@ -453,6 +457,152 @@ export class BillingService {
    * rather than from today means a customer who renews early keeps the days they
    * already paid for.
    */
+  /**
+   * Grant subscription time by hand.
+   *
+   * Payment is bank transfer: there is no gateway and no callback, so an
+   * operator has to be able to put time on an account directly — a customer who
+   * paid another way, a trial extension, an apology for an outage. Two things
+   * keep that from being a back door.
+   *
+   * It **stacks**: `extensionBase` is shared with `activatePlan`, so a grant
+   * adds to whatever the customer still has rather than resetting the clock to
+   * "now + N" and quietly taking time they already paid for.
+   *
+   * It is **recorded**: a zero-amount `payments` row names the admin and the
+   * reason, so the money view answers "where did this subscription come from"
+   * for a comp exactly as it does for a transfer. Zero rather than an invented
+   * figure, because `getActuals()` reads these rows — a comped month is no
+   * revenue, and pretending otherwise would flatter the margin.
+   */
+  async extendSubscription(
+    userId: string,
+    options: { days: number; planId?: string; adminId: string; note?: string },
+    now: Date = new Date(),
+  ): Promise<Subscription> {
+    const days = Number(options.days);
+    if (!Number.isFinite(days) || !Number.isInteger(days) || days < 1 || days > MAX_GRANT_DAYS) {
+      throw new BadRequestException(
+        `Süre 1 ile ${MAX_GRANT_DAYS} gün arasında olmalıdır.`,
+      );
+    }
+
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+    if (!user) throw new NotFoundException('Kullanıcı bulunamadı');
+
+    const current = await this.subscriptionsRepository.findOne({
+      where: { userId, status: SubscriptionStatus.ACTIVE },
+      order: { startedAt: 'DESC' },
+    });
+
+    // Naming no plan means "more of what they already have".
+    const planId = options.planId ?? current?.planId ?? user.planId ?? null;
+    if (!planId) {
+      throw new BadRequestException('Bu kullanıcının planı yok, bir plan seçin.');
+    }
+
+    const plan = await this.plansRepository.findOne({ where: { id: planId } });
+    if (!plan) throw new NotFoundException('Plan bulunamadı');
+
+    const expiresAt = new Date(this.extensionBase(current, now));
+    expiresAt.setDate(expiresAt.getDate() + days);
+
+    // `autoRenew` is false for every bank-transfer subscription, so the period
+    // only describes the grant. A year or more reads as yearly.
+    const billingPeriod = days >= 365 ? BillingPeriod.YEARLY : BillingPeriod.MONTHLY;
+
+    const subscription = await this.dataSource.transaction(async (manager) =>
+      this.swapSubscription(manager, {
+        userId,
+        planId,
+        billingPeriod,
+        expiresAt,
+        now,
+        currentId: current?.id ?? null,
+      }),
+    );
+
+    const reason = options.note?.trim();
+    await this.paymentsRepository.save(
+      this.paymentsRepository.create({
+        userId,
+        planId,
+        subscriptionId: subscription.id,
+        amount: 0,
+        currency: 'TRY',
+        status: PaymentStatus.COMPLETED,
+        billingPeriod,
+        paidAt: now,
+        reviewedAt: now,
+        reviewedById: options.adminId,
+        referenceCode: `MANUAL-${randomBytes(6).toString('hex').toUpperCase()}`,
+        notes: `Manuel süre ekleme: ${days} gün${reason ? ` — ${reason}` : ''}`,
+      }),
+    );
+
+    this.logger.log(
+      `Manuel süre eklendi: kullanıcı ${userId}, ${days} gün, plan ${planId}, admin ${options.adminId}`,
+    );
+
+    return subscription;
+  }
+
+  /**
+   * Where an extension starts counting. Remaining time is never lost — a
+   * renewal or a grant stacks on an unexpired subscription.
+   */
+  private extensionBase(current: Subscription | null, now: Date): Date {
+    return current?.expiresAt && new Date(current.expiresAt) > now
+      ? new Date(current.expiresAt)
+      : new Date(now);
+  }
+
+  /**
+   * Retire the old subscription and write the new one, inside a caller's
+   * transaction. One ACTIVE row per user is an invariant the entitlement check
+   * relies on, so both paths that create a subscription go through here.
+   */
+  private async swapSubscription(
+    manager: EntityManager,
+    opts: {
+      userId: string;
+      planId: string;
+      billingPeriod: BillingPeriod;
+      expiresAt: Date;
+      now: Date;
+      currentId: string | null;
+    },
+  ): Promise<Subscription> {
+    if (opts.currentId) {
+      await manager.update(
+        Subscription,
+        { id: opts.currentId },
+        { status: SubscriptionStatus.EXPIRED, cancelledAt: opts.now },
+      );
+    }
+
+    const subscription = await manager.save(
+      manager.create(Subscription, {
+        userId: opts.userId,
+        planId: opts.planId,
+        status: SubscriptionStatus.ACTIVE,
+        billingPeriod: opts.billingPeriod,
+        startedAt: opts.now,
+        expiresAt: opts.expiresAt,
+        autoRenew: false, // bank transfer is collected manually each period
+      }),
+    );
+
+    // Clear the trial: the user is on a paid plan now.
+    await manager.update(
+      User,
+      { id: opts.userId },
+      { planId: opts.planId, trialEndsAt: null },
+    );
+
+    return subscription as Subscription;
+  }
+
   private async activatePlan(payment: Payment): Promise<void> {
     const yearly = payment.billingPeriod === BillingPeriod.YEARLY;
 
@@ -462,38 +612,24 @@ export class BillingService {
     });
 
     const now = new Date();
-    const base =
-      current?.expiresAt && current.expiresAt > now ? new Date(current.expiresAt) : new Date(now);
-    const expiresAt = new Date(base);
+    // Shared with `extendSubscription`: remaining time is never destroyed, and
+    // one ACTIVE row per user is an invariant the entitlement check relies on.
+    // Two copies of either rule is two places to get a customer's balance wrong.
+    const expiresAt = this.extensionBase(current, now);
     if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
     else expiresAt.setMonth(expiresAt.getMonth() + 1);
 
     await this.dataSource.transaction(async (manager) => {
-      if (current) {
-        await manager.update(Subscription, { id: current.id }, {
-          status: SubscriptionStatus.EXPIRED,
-          cancelledAt: now,
-        });
-      }
-
-      const subscription = await manager.save(
-        manager.create(Subscription, {
-          userId: payment.userId,
-          planId: payment.planId!,
-          status: SubscriptionStatus.ACTIVE,
-          billingPeriod: yearly ? BillingPeriod.YEARLY : BillingPeriod.MONTHLY,
-          startedAt: now,
-          expiresAt,
-          autoRenew: false, // bank transfer is collected manually each period
-        }),
-      );
+      const subscription = await this.swapSubscription(manager, {
+        userId: payment.userId,
+        planId: payment.planId!,
+        billingPeriod: yearly ? BillingPeriod.YEARLY : BillingPeriod.MONTHLY,
+        expiresAt,
+        now,
+        currentId: current?.id ?? null,
+      });
 
       await manager.update(Payment, { id: payment.id }, { subscriptionId: subscription.id });
-      // Clear the trial: the user is on a paid plan now.
-      await manager.update(User, { id: payment.userId }, {
-        planId: payment.planId!,
-        trialEndsAt: null,
-      });
     });
   }
 

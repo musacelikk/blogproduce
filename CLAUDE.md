@@ -272,6 +272,21 @@ transfer cannot both credit it. Bank details come from env (`BANK_IBAN`, `BANK_N
 `BANK_ACCOUNT_HOLDER`), not the database, and orders are refused outright when they are unset
 rather than quoting a blank IBAN.
 
+**Subscription time can be granted by hand**, because bank transfer has no gateway and no callback:
+`extendSubscription()` (admin only, `POST /billing/admin/users/:userId/extend-subscription`) puts
+days on an account for a customer who paid another way, a trial extension, or an outage apology.
+Two things keep it from being a back door. It **stacks** — `extensionBase()` is shared with
+`activatePlan()`, so a grant adds to whatever the customer still has rather than resetting the
+clock and quietly taking time they paid for. And it is **recorded**, as a zero-amount `payments`
+row naming the admin and the reason, so the money view answers "where did this subscription come
+from" for a comp exactly as it does for a transfer; zero rather than an invented figure, because
+`getActuals()` reads those rows and a comped month is no revenue. Both paths that create a
+subscription go through `swapSubscription()`, which keeps the one-ACTIVE-row-per-user invariant the
+entitlement check relies on. `billing-admin-routes.spec.ts` asserts by reflection that every
+`billing/admin/*` route carries `@Roles(ADMIN)` — the controller guard alone only proves someone is
+logged in, and an unguarded extend route is a button any customer can press to give themselves a
+paid plan forever.
+
 `CostAnalysisService` powers the admin cost calculator: projected per-plan margins at full
 allowance usage, observed per-model spend from real revisions, and a what-if endpoint for pricing
 a plan before creating it. **Plan prices are editable in the admin panel** — the blueprints are
