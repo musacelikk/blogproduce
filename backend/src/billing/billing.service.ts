@@ -545,13 +545,16 @@ export class BillingService {
     const subscription = await this.dataSource.transaction(async (manager) => {
       const current = await this.lockUserBilling(manager, userId);
 
+      // Unlimited on *this* plan: there is nothing a day count can add, and
+      // writing one would cap them. Moving them to another plan for a set time
+      // is a different, deliberate thing and is allowed.
       const base = this.extensionBase(current, now);
-      if (base === null) {
+      if (base === null && current?.planId === planId) {
         throw new BadRequestException(
-          'Bu kullanıcının süresiz aboneliği var; gün eklemek onu sınırlandırır.',
+          'Bu kullanıcının bu planda süresiz aboneliği var; gün eklemek onu sınırlandırır.',
         );
       }
-      const expiresAt = new Date(base);
+      const expiresAt = new Date(base ?? now);
       expiresAt.setDate(expiresAt.getDate() + days);
 
       const created = await this.swapSubscription(manager, {
@@ -695,8 +698,13 @@ export class BillingService {
 
       // A customer who already never expires keeps that; billing them a month
       // must not take their unlimited access away.
+      //
+      // But unlimited access belongs to the plan it was granted on, not to the
+      // account. Carrying it across a plan change would sell one month of the
+      // expensive plan and deliver it forever.
       const base = this.extensionBase(current, now);
-      const expiresAt = base === null ? null : new Date(base);
+      const keepsUnlimited = base === null && current?.planId === payment.planId;
+      const expiresAt = keepsUnlimited ? null : new Date(base ?? now);
       if (expiresAt) {
         if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
         else expiresAt.setMonth(expiresAt.getMonth() + 1);

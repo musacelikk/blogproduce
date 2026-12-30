@@ -276,9 +276,15 @@ conditional on `pending`. Money in, nothing out, unrepeatable. That is why `acti
 
 **A null `expires_at` means the subscription never expires** — `getEntitlement()` reads it that way,
 so it is the most valuable state a customer can hold. `extensionBase()` returns `null` for it rather
-than folding it into a date: `activatePlan()` keeps the new row unlimited, `extendSubscription()`
-refuses (adding days would convert a lifetime account into a dated one), and migration 008's dedupe
-orders `NULLS FIRST` so it is never the row that gets retired. Bank details come from env (`BANK_IBAN`, `BANK_NAME`,
+than folding it into a date, and migration 008's dedupe orders `NULLS FIRST` so it is never the row
+that gets retired.
+
+**Unlimited access belongs to the plan it was granted on, not to the account.** Carrying a null
+expiry across a plan change sells one month of the expensive plan and delivers it forever, so both
+paths compare the plan: `activatePlan()` keeps the row unlimited only when the purchase is the plan
+already held without expiry and otherwise dates it from today, and `extendSubscription()` refuses a
+day count only on the same plan — moving a lifetime customer onto a different plan for a set time is
+a deliberate, allowed thing. Bank details come from env (`BANK_IBAN`, `BANK_NAME`,
 `BANK_ACCOUNT_HOLDER`), not the database, and orders are refused outright when they are unset
 rather than quoting a blank IBAN.
 

@@ -138,3 +138,70 @@ describe('a subscription that never expires', () => {
     expect(subscription.expiresAt).toBeNull();
   });
 });
+
+/**
+ * Unlimited access belongs to the plan it was granted on, not to the account.
+ *
+ * Carrying a null expiry across a plan change sells one month of the expensive
+ * plan and delivers it forever: the customer holds lifetime Starter, buys a
+ * month of Premium, and the new row inherits "never expires" with the new
+ * plan's entitlements. The duration has to stop at the plan boundary.
+ */
+describe('a lifetime plan does not pay for a different one', () => {
+  const lifetimeStarter = {
+    id: 'sub-life',
+    planId: 'plan-starter',
+    expiresAt: null,
+    status: SubscriptionStatus.ACTIVE,
+  };
+
+  it('dates the new subscription when the customer buys a different plan', async () => {
+    const { service, saved } = build({
+      current: lifetimeStarter,
+      payment: {
+        id: 'pay-1',
+        userId: 'user-1',
+        planId: 'plan-premium',
+        billingPeriod: 'monthly',
+      },
+    });
+
+    await service.confirmPayment('pay-1', 'admin-1');
+
+    const subscription = saved.find((row) => row.status === SubscriptionStatus.ACTIVE);
+    expect(subscription.planId).toBe('plan-premium');
+    // One month bought, one month delivered.
+    expect(subscription.expiresAt).toBeInstanceOf(Date);
+  });
+
+  it('keeps it unlimited only when the plan is the one they already hold', async () => {
+    const { service, saved } = build({
+      current: lifetimeStarter,
+      payment: {
+        id: 'pay-1',
+        userId: 'user-1',
+        planId: 'plan-starter',
+        billingPeriod: 'monthly',
+      },
+    });
+
+    await service.confirmPayment('pay-1', 'admin-1');
+
+    const subscription = saved.find((row) => row.status === SubscriptionStatus.ACTIVE);
+    expect(subscription.expiresAt).toBeNull();
+  });
+
+  it('lets an admin move a lifetime customer onto a different plan for a set time', async () => {
+    const { service, saved } = build({ current: lifetimeStarter });
+
+    await service.extendSubscription(
+      'user-1',
+      { days: 30, planId: 'plan-premium', adminId: 'admin-1' },
+      new Date('2026-12-30T10:00:00Z'),
+    );
+
+    const subscription = saved.find((row) => row.status === SubscriptionStatus.ACTIVE);
+    expect(subscription.planId).toBe('plan-premium');
+    expect(subscription.expiresAt).toEqual(new Date('2027-01-29T10:00:00Z'));
+  });
+});
