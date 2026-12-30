@@ -9,6 +9,7 @@ import { AUTOPILOT_004 } from './migrations/004-autopilot';
 import { GENERATION_JOB_STAGE_005 } from './migrations/005-generation-job-stage';
 import { AUTOPILOT_PROMOTION_006 } from './migrations/006-autopilot-promotion';
 import { POST_SCOPE_AND_RATE_LIMITS_007 } from './migrations/007-post-scope-and-rate-limits';
+import { ONE_ACTIVE_SUBSCRIPTION_008 } from './migrations/008-one-active-subscription';
 
 /** Applied in order on every boot. Append new files here; never reorder. */
 export const ALL_MIGRATIONS = [
@@ -19,6 +20,7 @@ export const ALL_MIGRATIONS = [
   ...GENERATION_JOB_STAGE_005,
   ...AUTOPILOT_PROMOTION_006,
   ...POST_SCOPE_AND_RATE_LIMITS_007,
+  ...ONE_ACTIVE_SUBSCRIPTION_008,
 ];
 
 export interface SchemaStatement {

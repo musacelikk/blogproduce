@@ -24,14 +24,28 @@ import { PaymentStatus } from '../entities/payment.entity';
 function build(opts: { current?: any; plan?: any; user?: any } = {}) {
   const saved: any[] = [];
   const updates: any[] = [];
+  const payments: any[] = [];
+  const current = opts.current ?? null;
 
+  const findOnes: any[] = [];
   const manager = {
+    findOne: jest.fn((entity: any, opts: any) => {
+      const name = entity?.name ?? String(entity);
+      findOnes.push({ entity: name, opts });
+      // The lock reads User; the row the money is computed from is Subscription.
+      if (name === 'Subscription') return Promise.resolve(current);
+      return Promise.resolve(opts?.where?.id ? { id: opts.where.id } : null);
+    }),
     update: jest.fn((entity: any, criteria: any, patch: any) => {
       updates.push({ entity: entity?.name ?? String(entity), criteria, patch });
       return Promise.resolve({ affected: 1 });
     }),
-    create: jest.fn((_entity: any, data: any) => data),
+    create: jest.fn((entity: any, data: any) => ({ __entity: entity?.name, ...data })),
     save: jest.fn((data: any) => {
+      if (data.__entity === 'Payment') {
+        payments.push(data);
+        return Promise.resolve({ id: 'pay-1', ...data });
+      }
       saved.push(data);
       return Promise.resolve({ id: 'sub-new', ...data });
     }),
@@ -42,7 +56,7 @@ function build(opts: { current?: any; plan?: any; user?: any } = {}) {
   };
 
   const subscriptionsRepository = {
-    findOne: jest.fn().mockResolvedValue(opts.current ?? null),
+    findOne: jest.fn().mockResolvedValue(current),
   };
   const plansRepository = {
     findOne: jest.fn().mockResolvedValue(
@@ -70,7 +84,7 @@ function build(opts: { current?: any; plan?: any; user?: any } = {}) {
     dataSource as any,
   );
 
-  return { service, saved, updates, paymentsRepository, subscriptionsRepository, plansRepository };
+  return { service, saved, updates, payments, findOnes, manager, paymentsRepository, subscriptionsRepository, plansRepository };
 }
 
 const ADMIN = 'admin-9';
@@ -154,7 +168,7 @@ describe('BillingService.extendSubscription', () => {
   });
 
   it('records who granted the time, and that it was not a sale', async () => {
-    const { service, paymentsRepository } = build({ current: null });
+    const { service, payments } = build({ current: null });
 
     await service.extendSubscription(
       'user-1',
@@ -162,7 +176,7 @@ describe('BillingService.extendSubscription', () => {
       now,
     );
 
-    const payment = paymentsRepository.save.mock.calls[0][0];
+    const payment = payments[0];
     expect(Number(payment.amount)).toBe(0);
     expect(payment.status).toBe(PaymentStatus.COMPLETED);
     expect(payment.reviewedById).toBe(ADMIN);
@@ -226,5 +240,70 @@ describe('BillingService.extendSubscription', () => {
     await service.extendSubscription('user-1', { days: 7, adminId: ADMIN }, now);
 
     expect(saved[0].planId).toBe('plan-pro');
+  });
+});
+
+/**
+ * A grant is one privileged write, so it has to commit as one.
+ *
+ * The audit row used to be saved after the transaction closed. A failure in
+ * between — a constraint, a dropped connection, a restart — left a customer
+ * holding a subscription with nothing recording where it came from, which is
+ * the one question a billing system has to be able to answer about a comp.
+ *
+ * And the subscription was read *before* the transaction: two grants landing
+ * together (two admins, or a grant racing an admin confirming a transfer) both
+ * saw the same current row, both computed from the same base and both
+ * inserted, leaving two ACTIVE subscriptions and losing the time one of them
+ * granted. Same shape as the rate-limit counter: read-then-write under
+ * contention, resolved by locking the user row for the length of the write.
+ */
+describe('BillingService.extendSubscription atomicity', () => {
+  const now = new Date('2026-12-30T10:00:00Z');
+
+  it('writes the audit row inside the transaction', async () => {
+    const { service, payments, paymentsRepository } = build({ current: null });
+
+    await service.extendSubscription(
+      'user-1',
+      { days: 30, planId: 'plan-pro', adminId: ADMIN },
+      now,
+    );
+
+    expect(payments).toHaveLength(1);
+    // Not through the repository, which would commit separately.
+    expect(paymentsRepository.save).not.toHaveBeenCalled();
+  });
+
+  it('locks the user row before reading the subscription it is about to replace', async () => {
+    const { service, findOnes } = build({ current: null });
+
+    await service.extendSubscription(
+      'user-1',
+      { days: 30, planId: 'plan-pro', adminId: ADMIN },
+      now,
+    );
+
+    const lock = findOnes.find((f) => f.opts?.lock);
+    expect(lock).toBeDefined();
+    expect(lock.opts.lock.mode).toBe('pessimistic_write');
+    // The lock has to come first, or it serialises nothing.
+    expect(findOnes.indexOf(lock)).toBe(0);
+  });
+
+  it('computes the new expiry from the row it read under the lock', async () => {
+    const current = {
+      id: 'sub-old',
+      planId: 'plan-pro',
+      expiresAt: new Date('2027-01-20T10:00:00Z'),
+      status: SubscriptionStatus.ACTIVE,
+    };
+    const { service, saved, findOnes } = build({ current });
+
+    await service.extendSubscription('user-1', { days: 30, adminId: ADMIN }, now);
+
+    const subRead = findOnes.filter((f) => f.entity === 'Subscription');
+    expect(subRead.length).toBeGreaterThan(0);
+    expect(saved[0].expiresAt).toEqual(new Date('2027-02-19T10:00:00Z'));
   });
 });

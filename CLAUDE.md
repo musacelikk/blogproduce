@@ -281,8 +281,15 @@ clock and quietly taking time they paid for. And it is **recorded**, as a zero-a
 row naming the admin and the reason, so the money view answers "where did this subscription come
 from" for a comp exactly as it does for a transfer; zero rather than an invented figure, because
 `getActuals()` reads those rows and a comped month is no revenue. Both paths that create a
-subscription go through `swapSubscription()`, which keeps the one-ACTIVE-row-per-user invariant the
-entitlement check relies on. `billing-admin-routes.spec.ts` asserts by reflection that every
+subscription go through `swapSubscription()`, inside a transaction that first takes a
+`FOR UPDATE` lock on the user (`lockUserBilling()`) and re-reads the current subscription under it.
+Reading that row before the transaction was read-then-write under contention — two admins
+confirming two transfers, or a grant racing a confirmation, both saw the same row, both computed
+from the same base and both inserted, leaving two ACTIVE subscriptions and losing the time one of
+them granted. The audit row is written inside the same transaction, so a grant and the record of
+where it came from commit together. Migration 008 adds a partial unique index on
+`subscriptions (user_id) WHERE status = 'active'` as the backstop, because a lock only serialises
+the writers that take it. `billing-admin-routes.spec.ts` asserts by reflection that every
 `billing/admin/*` route carries `@Roles(ADMIN)` — the controller guard alone only proves someone is
 logged in, and an unguarded extend route is a button any customer can press to give themselves a
 paid plan forever.

@@ -482,21 +482,21 @@ export class BillingService {
   ): Promise<Subscription> {
     const days = Number(options.days);
     if (!Number.isFinite(days) || !Number.isInteger(days) || days < 1 || days > MAX_GRANT_DAYS) {
-      throw new BadRequestException(
-        `Süre 1 ile ${MAX_GRANT_DAYS} gün arasında olmalıdır.`,
-      );
+      throw new BadRequestException(`Süre 1 ile ${MAX_GRANT_DAYS} gün arasında olmalıdır.`);
     }
 
     const user = await this.usersRepository.findOne({ where: { id: userId } });
     if (!user) throw new NotFoundException('Kullanıcı bulunamadı');
 
-    const current = await this.subscriptionsRepository.findOne({
+    // Read outside the lock only to resolve defaults and reject bad input
+    // cheaply; the row the money is computed from is re-read under the lock.
+    const existing = await this.subscriptionsRepository.findOne({
       where: { userId, status: SubscriptionStatus.ACTIVE },
       order: { startedAt: 'DESC' },
     });
 
     // Naming no plan means "more of what they already have".
-    const planId = options.planId ?? current?.planId ?? user.planId ?? null;
+    const planId = options.planId ?? existing?.planId ?? user.planId ?? null;
     if (!planId) {
       throw new BadRequestException('Bu kullanıcının planı yok, bir plan seçin.');
     }
@@ -504,47 +504,84 @@ export class BillingService {
     const plan = await this.plansRepository.findOne({ where: { id: planId } });
     if (!plan) throw new NotFoundException('Plan bulunamadı');
 
-    const expiresAt = new Date(this.extensionBase(current, now));
-    expiresAt.setDate(expiresAt.getDate() + days);
-
     // `autoRenew` is false for every bank-transfer subscription, so the period
     // only describes the grant. A year or more reads as yearly.
     const billingPeriod = days >= 365 ? BillingPeriod.YEARLY : BillingPeriod.MONTHLY;
+    const reason = options.note?.trim();
 
-    const subscription = await this.dataSource.transaction(async (manager) =>
-      this.swapSubscription(manager, {
+    // The grant and the record of it are one write. The audit row used to be
+    // saved after the transaction closed, so a failure in between left a
+    // customer holding a subscription with nothing saying where it came from —
+    // the one question a billing system has to answer about a comp.
+    const subscription = await this.dataSource.transaction(async (manager) => {
+      const current = await this.lockUserBilling(manager, userId);
+
+      const expiresAt = this.extensionBase(current, now);
+      expiresAt.setDate(expiresAt.getDate() + days);
+
+      const created = await this.swapSubscription(manager, {
         userId,
         planId,
         billingPeriod,
         expiresAt,
         now,
         currentId: current?.id ?? null,
-      }),
-    );
+      });
 
-    const reason = options.note?.trim();
-    await this.paymentsRepository.save(
-      this.paymentsRepository.create({
-        userId,
-        planId,
-        subscriptionId: subscription.id,
-        amount: 0,
-        currency: 'TRY',
-        status: PaymentStatus.COMPLETED,
-        billingPeriod,
-        paidAt: now,
-        reviewedAt: now,
-        reviewedById: options.adminId,
-        referenceCode: `MANUAL-${randomBytes(6).toString('hex').toUpperCase()}`,
-        notes: `Manuel süre ekleme: ${days} gün${reason ? ` — ${reason}` : ''}`,
-      }),
-    );
+      await manager.save(
+        manager.create(Payment, {
+          userId,
+          planId,
+          subscriptionId: created.id,
+          amount: 0,
+          currency: 'TRY',
+          status: PaymentStatus.COMPLETED,
+          billingPeriod,
+          paidAt: now,
+          reviewedAt: now,
+          reviewedById: options.adminId,
+          referenceCode: `MANUAL-${randomBytes(6).toString('hex').toUpperCase()}`,
+          notes: `Manuel süre ekleme: ${days} gün${reason ? ` — ${reason}` : ''}`,
+        }),
+      );
+
+      return created;
+    });
 
     this.logger.log(
       `Manuel süre eklendi: kullanıcı ${userId}, ${days} gün, plan ${planId}, admin ${options.adminId}`,
     );
 
     return subscription;
+  }
+
+  /**
+   * Serialise everything that changes a user's subscription.
+   *
+   * Reading the current row before the transaction and writing after it is
+   * read-then-write under contention: two grants landing together — two
+   * admins, or a grant racing a confirmed transfer — both saw the same row,
+   * both computed from the same base, and both inserted. The result is two
+   * ACTIVE subscriptions and a customer silently losing the time one of them
+   * granted. Locking the user row holds both writers in line for the length of
+   * the write; migration 008 adds a partial unique index as the backstop.
+   *
+   * Returns the active subscription as seen *under* the lock, which is the row
+   * the new expiry has to be computed from.
+   */
+  private async lockUserBilling(
+    manager: EntityManager,
+    userId: string,
+  ): Promise<Subscription | null> {
+    await manager.findOne(User, {
+      where: { id: userId },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    return manager.findOne(Subscription, {
+      where: { userId, status: SubscriptionStatus.ACTIVE },
+      order: { startedAt: 'DESC' },
+    });
   }
 
   /**
@@ -594,11 +631,7 @@ export class BillingService {
     );
 
     // Clear the trial: the user is on a paid plan now.
-    await manager.update(
-      User,
-      { id: opts.userId },
-      { planId: opts.planId, trialEndsAt: null },
-    );
+    await manager.update(User, { id: opts.userId }, { planId: opts.planId, trialEndsAt: null });
 
     return subscription as Subscription;
   }
@@ -606,20 +639,21 @@ export class BillingService {
   private async activatePlan(payment: Payment): Promise<void> {
     const yearly = payment.billingPeriod === BillingPeriod.YEARLY;
 
-    const current = await this.subscriptionsRepository.findOne({
-      where: { userId: payment.userId, status: SubscriptionStatus.ACTIVE },
-      order: { startedAt: 'DESC' },
-    });
-
     const now = new Date();
-    // Shared with `extendSubscription`: remaining time is never destroyed, and
-    // one ACTIVE row per user is an invariant the entitlement check relies on.
-    // Two copies of either rule is two places to get a customer's balance wrong.
-    const expiresAt = this.extensionBase(current, now);
-    if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
-    else expiresAt.setMonth(expiresAt.getMonth() + 1);
 
     await this.dataSource.transaction(async (manager) => {
+      // Shared with `extendSubscription`: the row the new expiry is computed
+      // from is read under the lock, remaining time is never destroyed, and one
+      // ACTIVE row per user is an invariant the entitlement check relies on.
+      // Two copies of any of those rules is two places to get a customer's
+      // balance wrong — and two admins confirming two transfers for the same
+      // user at once is exactly how that happens.
+      const current = await this.lockUserBilling(manager, payment.userId);
+
+      const expiresAt = this.extensionBase(current, now);
+      if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+      else expiresAt.setMonth(expiresAt.getMonth() + 1);
+
       const subscription = await this.swapSubscription(manager, {
         userId: payment.userId,
         planId: payment.planId!,
