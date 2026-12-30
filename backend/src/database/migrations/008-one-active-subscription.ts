@@ -17,9 +17,11 @@ import { SchemaStatement } from '../schema-migrator.service';
  */
 export const ONE_ACTIVE_SUBSCRIPTION_008: SchemaStatement[] = [
   {
-    // Keep the longest-dated active row per user; retire the rest. `expires_at`
+    // Keep the most valuable active row per user; retire the rest. `expires_at`
     // rather than `started_at`, so a shorter row started later cannot shorten
-    // what the customer has.
+    // what the customer has — and NULLS FIRST, because `getEntitlement` reads a
+    // null `expires_at` as never expiring. Ranking it last would retire a
+    // lifetime subscription in favour of one that ends next month.
     sql: `UPDATE subscriptions s
              SET status = 'expired',
                  cancelled_at = COALESCE(s.cancelled_at, now())
@@ -27,7 +29,7 @@ export const ONE_ACTIVE_SUBSCRIPTION_008: SchemaStatement[] = [
               SELECT id,
                      ROW_NUMBER() OVER (
                        PARTITION BY user_id
-                       ORDER BY expires_at DESC NULLS LAST, started_at DESC, id
+                       ORDER BY expires_at DESC NULLS FIRST, started_at DESC, id
                      ) AS rn
                 FROM subscriptions
                WHERE status = 'active'

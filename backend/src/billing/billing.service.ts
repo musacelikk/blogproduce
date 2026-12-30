@@ -234,7 +234,24 @@ export class BillingService {
     tokenPackId: string | null = null,
     note?: string,
   ): Promise<{ tokens: number; balance: number }> {
-    return this.dataSource.transaction(async (manager) => {
+    return this.dataSource.transaction(async (manager) =>
+      this.creditTokensIn(manager, userId, tokens, amountTry, tokenPackId, note),
+    );
+  }
+
+  /**
+   * The body of `creditTokens`, on a caller's transaction. `confirmPayment`
+   * needs the credit to commit with the claim that marked the transfer paid.
+   */
+  private async creditTokensIn(
+    manager: EntityManager,
+    userId: string,
+    tokens: number,
+    amountTry: number,
+    tokenPackId: string | null = null,
+    note?: string,
+  ): Promise<{ tokens: number; balance: number }> {
+    return (async () => {
       await manager.insert(TokenPurchase, {
         userId,
         tokenPackId,
@@ -253,7 +270,7 @@ export class BillingService {
 
       const user = await manager.findOne(User, { where: { id: userId } });
       return { tokens, balance: Number(user?.tokenBalance ?? 0) };
-    });
+    })();
   }
 
   async getPurchaseHistory(userId: string): Promise<TokenPurchase[]> {
@@ -393,43 +410,55 @@ export class BillingService {
    * row from `pending` proceeds to fulfilment.
    */
   async confirmPayment(paymentId: string, adminId: string, note?: string): Promise<Payment> {
-    const claimed = await this.paymentsRepository
-      .createQueryBuilder()
-      .update(Payment)
-      .set({
-        status: PaymentStatus.COMPLETED,
-        paidAt: new Date(),
-        reviewedAt: new Date(),
-        reviewedById: adminId,
-        ...(note ? { notes: note } : {}),
-      })
-      .where('id = :paymentId AND status = :pending', {
-        paymentId,
-        pending: PaymentStatus.PENDING,
-      })
-      .execute();
+    // Claim and fulfil in **one** transaction. These used to be separate: the
+    // row flipped pending → completed, and if fulfilment then threw, the
+    // customer held nothing while the payment read as paid — and since the
+    // claim is conditional on `pending`, no admin could confirm it again.
+    // Money in, nothing out, no way back, which is the worst outcome a
+    // bank-transfer flow has. Rolling back together returns it to `pending`
+    // and the confirmation can simply be retried.
+    const payment = await this.dataSource.transaction(async (manager) => {
+      const claimed = await manager
+        .createQueryBuilder()
+        .update(Payment)
+        .set({
+          status: PaymentStatus.COMPLETED,
+          paidAt: new Date(),
+          reviewedAt: new Date(),
+          reviewedById: adminId,
+          ...(note ? { notes: note } : {}),
+        })
+        .where('id = :paymentId AND status = :pending', {
+          paymentId,
+          pending: PaymentStatus.PENDING,
+        })
+        .execute();
 
-    if (!claimed.affected) {
-      throw new ConflictException('Bu ödeme zaten işlenmiş veya bulunamadı');
-    }
+      if (!claimed.affected) {
+        throw new ConflictException('Bu ödeme zaten işlenmiş veya bulunamadı');
+      }
 
-    const payment = await this.paymentsRepository.findOne({
-      where: { id: paymentId },
-      relations: ['plan', 'tokenPack'],
+      const row = await manager.findOne(Payment, {
+        where: { id: paymentId },
+        relations: ['plan', 'tokenPack'],
+      });
+      if (!row) throw new NotFoundException('Ödeme bulunamadı');
+
+      if (row.tokenPackId || row.tokens) {
+        await this.creditTokensIn(
+          manager,
+          row.userId,
+          Number(row.tokens ?? 0),
+          Number(row.amount ?? 0),
+          row.tokenPackId,
+          `Havale onayı — ${row.referenceCode}`,
+        );
+      } else if (row.planId) {
+        await this.activatePlan(manager, row);
+      }
+
+      return row;
     });
-    if (!payment) throw new NotFoundException('Ödeme bulunamadı');
-
-    if (payment.tokenPackId || payment.tokens) {
-      await this.creditTokens(
-        payment.userId,
-        Number(payment.tokens ?? 0),
-        Number(payment.amount ?? 0),
-        payment.tokenPackId,
-        `Havale onayı — ${payment.referenceCode}`,
-      );
-    } else if (payment.planId) {
-      await this.activatePlan(payment);
-    }
 
     this.logger.log(
       `Ödeme onaylandı: ${payment.referenceCode} (kullanıcı ${payment.userId}, ${payment.amount} TRY)`,
@@ -516,7 +545,13 @@ export class BillingService {
     const subscription = await this.dataSource.transaction(async (manager) => {
       const current = await this.lockUserBilling(manager, userId);
 
-      const expiresAt = this.extensionBase(current, now);
+      const base = this.extensionBase(current, now);
+      if (base === null) {
+        throw new BadRequestException(
+          'Bu kullanıcının süresiz aboneliği var; gün eklemek onu sınırlandırır.',
+        );
+      }
+      const expiresAt = new Date(base);
       expiresAt.setDate(expiresAt.getDate() + days);
 
       const created = await this.swapSubscription(manager, {
@@ -587,8 +622,15 @@ export class BillingService {
   /**
    * Where an extension starts counting. Remaining time is never lost — a
    * renewal or a grant stacks on an unexpired subscription.
+   *
+   * `null` is returned for a subscription with no `expires_at`, which
+   * `getEntitlement` reads as never expiring. That is the most valuable state a
+   * customer can be in, so it is reported rather than folded into a date:
+   * computing "now + a month" from it would quietly convert a lifetime account
+   * into a dated one.
    */
-  private extensionBase(current: Subscription | null, now: Date): Date {
+  private extensionBase(current: Subscription | null, now: Date): Date | null {
+    if (current && current.expiresAt === null) return null;
     return current?.expiresAt && new Date(current.expiresAt) > now
       ? new Date(current.expiresAt)
       : new Date(now);
@@ -605,7 +647,7 @@ export class BillingService {
       userId: string;
       planId: string;
       billingPeriod: BillingPeriod;
-      expiresAt: Date;
+      expiresAt: Date | null;
       now: Date;
       currentId: string | null;
     },
@@ -636,12 +678,13 @@ export class BillingService {
     return subscription as Subscription;
   }
 
-  private async activatePlan(payment: Payment): Promise<void> {
+  /** Runs inside the caller's transaction, so fulfilment and the claim commit together. */
+  private async activatePlan(manager: EntityManager, payment: Payment): Promise<void> {
     const yearly = payment.billingPeriod === BillingPeriod.YEARLY;
 
     const now = new Date();
 
-    await this.dataSource.transaction(async (manager) => {
+    await (async () => {
       // Shared with `extendSubscription`: the row the new expiry is computed
       // from is read under the lock, remaining time is never destroyed, and one
       // ACTIVE row per user is an invariant the entitlement check relies on.
@@ -650,9 +693,14 @@ export class BillingService {
       // user at once is exactly how that happens.
       const current = await this.lockUserBilling(manager, payment.userId);
 
-      const expiresAt = this.extensionBase(current, now);
-      if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
-      else expiresAt.setMonth(expiresAt.getMonth() + 1);
+      // A customer who already never expires keeps that; billing them a month
+      // must not take their unlimited access away.
+      const base = this.extensionBase(current, now);
+      const expiresAt = base === null ? null : new Date(base);
+      if (expiresAt) {
+        if (yearly) expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+        else expiresAt.setMonth(expiresAt.getMonth() + 1);
+      }
 
       const subscription = await this.swapSubscription(manager, {
         userId: payment.userId,
@@ -664,7 +712,7 @@ export class BillingService {
       });
 
       await manager.update(Payment, { id: payment.id }, { subscriptionId: subscription.id });
-    });
+    })();
   }
 
   /** Orders abandoned past the quote window, so the inbox stays meaningful. */

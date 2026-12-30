@@ -268,7 +268,17 @@ arrives as a line on a bank statement. So the flow is two-phase and the split is
 **grants nothing**, and `confirmPayment()` — admin-only — is the single place fulfilment happens
 (credit tokens, or activate the subscription). Never fulfil on row creation. Confirmation uses a
 conditional UPDATE off `pending` rather than read-then-write, so two admins confirming the same
-transfer cannot both credit it. Bank details come from env (`BANK_IBAN`, `BANK_NAME`,
+transfer cannot both credit it — **inside the same transaction as the fulfilment**. They used to be
+separate statements: the row flipped to `completed`, and a fulfilment that then threw left the
+customer holding nothing while the payment read as paid, with no way back because the claim is
+conditional on `pending`. Money in, nothing out, unrepeatable. That is why `activatePlan()` and
+`creditTokensIn()` take the caller's `EntityManager`.
+
+**A null `expires_at` means the subscription never expires** — `getEntitlement()` reads it that way,
+so it is the most valuable state a customer can hold. `extensionBase()` returns `null` for it rather
+than folding it into a date: `activatePlan()` keeps the new row unlimited, `extendSubscription()`
+refuses (adding days would convert a lifetime account into a dated one), and migration 008's dedupe
+orders `NULLS FIRST` so it is never the row that gets retired. Bank details come from env (`BANK_IBAN`, `BANK_NAME`,
 `BANK_ACCOUNT_HOLDER`), not the database, and orders are refused outright when they are unset
 rather than quoting a blank IBAN.
 
